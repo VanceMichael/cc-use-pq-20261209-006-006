@@ -1,7 +1,9 @@
 import { decodeArchive, encodeArchive, MAX_ARCHIVE, MAX_PACKETS, MAX_SCHEDULE, readJson } from './bundle/archive.js';
 import { compileBundle } from './bundle/import.js';
 import { decodeMatch, MAX_BUNDLE, MAX_EVENTS, MAX_SECOND } from './bundle/match.js';
-import { int, key, MatchError } from './bundle/wire.js';
+import { decodeNotice, compileNotice, MAX_NOTICE } from './bundle/notice.js';
+import { decodeCase, encodeCase, MAX_CASE, MAX_CASE_NOTICES } from './bundle/case.js';
+import { int, key, MatchError, name } from './bundle/wire.js';
 import { parseLeague } from './competition/register.js';
 import { boundedFile, saveResult } from './desk/files.js';
 import { audit, compareGroups, matchTimeline } from './desk/ledger.js';
@@ -9,11 +11,22 @@ import { checkReport, groupEvidence, manifest } from './desk/provenance.js';
 import { benchEvidence, discipline, leadWindows, teamReview } from './desk/summary.js';
 import { qualification } from './desk/qualification.js';
 import { scoreAt, technical } from './desk/technical.js';
+import {
+  currentBoard, listNotices, listPublications, mergeNotices, openOffice, publish, replay,
+} from './desk/office.js';
 
 const commands = [
   'pack MATCH-JSON BUNDLE',
   'inspect BUNDLE',
+  'pack-notice NOTICE-JSON NOTICE',
+  'inspect-notice NOTICE',
   'archive SCHEDULE ARCHIVE [BUNDLE...]',
+  'case ARCHIVE CASE [NOTICE...]',
+  'publish ARCHIVE CASE MOMENT LABEL',
+  'publications ARCHIVE CASE',
+  'notices ARCHIVE CASE [MATCH]',
+  'board ARCHIVE CASE GROUP',
+  'replay ARCHIVE CASE GROUP MOMENT-OR-LABEL',
   'inventory ARCHIVE',
   'review ARCHIVE REPORT',
   'check ARCHIVE REPORT',
@@ -64,6 +77,34 @@ async function evaluate(path:string) {
   return { source, report:audit(source.catalogue,source.packets) };
 }
 
+async function readCase(path:string, archiveFingerprint?:string) {
+  try {
+    return decodeCase(await boundedFile(path,MAX_CASE));
+  } catch (error) {
+    if (archiveFingerprint && (error as NodeJS.ErrnoException).code==='ENOENT') {
+      return decodeCase(encodeCase({ archiveFingerprint,notices:[],publications:[] }));
+    }
+    throw error;
+  }
+}
+
+async function office(path:string, casePath:string, allowCreate=false) {
+  const { source, report }=await evaluate(path);
+  const league=parseLeague(source.catalogue);
+  const matches=new Map(report.matches.map(view=>[view.fixture,view]));
+  const caseFile=await readCase(casePath,allowCreate ? source.fingerprint : undefined);
+  return openOffice(league,matches,source.fingerprint,caseFile);
+}
+
+async function collectNotices(paths:string[]):Promise<Buffer[]> {
+  int(paths.length,'notice input files',0,MAX_CASE_NOTICES);
+  const files: Buffer[] = [];
+  for (const path of paths) {
+    files.push(await boundedFile(path,MAX_NOTICE));
+  }
+  return files;
+}
+
 async function prepare(command:string,args:string[]):Promise<boolean> {
   if (command==='pack' && args.length===2) {
     const raw=readJson(await boundedFile(args[0],MAX_SCHEDULE),'editable bundle');
@@ -74,6 +115,17 @@ async function prepare(command:string,args:string[]):Promise<boolean> {
   }
   if (command==='inspect' && args.length===1) {
     print(decodeMatch(await boundedFile(args[0],MAX_BUNDLE)));
+    return true;
+  }
+  if (command==='pack-notice' && args.length===2) {
+    const raw=readJson(await boundedFile(args[0],MAX_SCHEDULE),'editable notice');
+    const bytes=compileNotice(raw);
+    await saveResult(args[1],bytes);
+    print({ path:args[1],bytes:bytes.length });
+    return true;
+  }
+  if (command==='inspect-notice' && args.length===1) {
+    print(decodeNotice(await boundedFile(args[0],MAX_NOTICE)));
     return true;
   }
   if (command==='archive' && args.length>=2) {
@@ -168,12 +220,58 @@ async function query(command:string,args:string[]):Promise<boolean> {
   return false;
 }
 
+async function officeCommands(command:string,args:string[]):Promise<boolean> {
+  if (command==='case' && args.length>=2) {
+    const state=await office(args[0],args[1],true);
+    const incoming=await collectNotices(args.slice(2));
+    const { file,summary }=mergeNotices(state,incoming);
+    const bytes=encodeCase(file);
+    await saveResult(args[1],bytes);
+    print({ path:args[1],bytes:bytes.length,admitted:summary.admitted,
+      duplicates:summary.duplicates,drafts:summary.notices.filter(n=>n.outcome==='draft').length,
+      active:summary.notices.filter(n=>n.effective).length });
+    return true;
+  }
+  if (command==='publish' && args.length===4) {
+    const state=await office(args[0],args[1]);
+    const moment=sized(args[2],0xffffffff);
+    const label=name(args[3],'publication label',128);
+    const { file,publication }=publish(state,moment,label);
+    await saveResult(args[1],encodeCase(file));
+    print(publication);
+    return true;
+  }
+  if (command==='publications' && args.length===2) {
+    const state=await office(args[0],args[1]);
+    print({ caseFingerprint:state.caseFile.fingerprint,publications:listPublications(state) });
+    return true;
+  }
+  if (command==='notices' && (args.length===2 || args.length===3)) {
+    const state=await office(args[0],args[1]);
+    print({ archive:state.caseFile.archiveFingerprint,notices:listNotices(state,
+      args.length===3 ? key(args[2],'match') : undefined) });
+    return true;
+  }
+  if (command==='board' && args.length===3) {
+    print(currentBoard(await office(args[0],args[1]),key(args[2],'group')));
+    return true;
+  }
+  if (command==='replay' && args.length===4) {
+    const state=await office(args[0],args[1]);
+    const target=/^\d+$/.test(args[3]) ? sized(args[3],0xffffffff) : name(args[3],'publication label',128);
+    print(replay(state,key(args[2],'group'),target));
+    return true;
+  }
+  return false;
+}
+
 async function main([command,...args]:string[]):Promise<void> {
   if (!command || command==='--help') {
     print({ usage:'npm start -- COMMAND',commands });
     return;
   }
-  if (await prepare(command,args) || await review(command,args) || await query(command,args)) {
+  if (await prepare(command,args) || await officeCommands(command,args) ||
+      await review(command,args) || await query(command,args)) {
     return;
   }
   throw new MatchError('invalid','unknown command or incorrect argument count');
